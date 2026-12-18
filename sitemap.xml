@@ -649,6 +649,12 @@
     <priority>0.5</priority>
   </url>
 <url>
+    <loc>https://moradou.jp/kit/fk-ken-muryo-juku/</loc>
+    <lastmod>2026-12-18</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.5</priority>
+  </url>
+<url>
     <loc>https://moradou.jp/kit/fk-ken-nanbyo-iryohi/</loc>
     <lastmod>2026-12-18</lastmod>
     <changefreq>weekly</changefreq>
@@ -1898,6 +1904,12 @@
   </url>
 <url>
     <loc>https://moradou.jp/life/kosodate/</loc>
+    <lastmod>2026-12-18</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.6</priority>
+  </url>
+<url>
+    <loc>https://moradou.jp/life/manabi/</loc>
     <lastmod>2026-12-18</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.6</priority>
