@@ -10,9 +10,18 @@
 name: build
 on:
   schedule:
-    # hojo-hq の収集cron(03/09/15/21時 JST)の30分後に組み立てる。
-    # JST = UTC+9 なので、UTCでは 18:30 / 00:30 / 06:30 / 12:30。
-    - cron: "30 18,0,6,12 * * *"
+    # 毎時37分に組み立てる(2026-12-20 変更。それまでは 1日4回 UTC 18:30 / 00:30 / 06:30 / 12:30)。
+    # もらいわすれ堂の制度データを集めるのは hojo-hq の fukugiiro-fetch.yml(cron は 06:00 / 18:00 JST。
+    # 実際の起動は GitHub の混雑で数時間遅れ、2026-12 は概ね UTC 0〜2時台と15時前後)。
+    # 以前ここに書いていた「03/09/15/21時 JST の収集」は沖縄企業のミカタ(update.yml)の時刻で、
+    # もらいわすれ堂の収集とは別物だった(取り違え)。
+    # 収集の終わる時刻が日によって数時間ずれるため、決まった時刻に合わせず、毎時の起動機会を設けて
+    # どの時刻に収集が終わっても次の起動で拾えるようにする。GitHub の schedule は遅れ・間引きがあるため、
+    # 毎時起動しても公開までの時間は保証しない(2026-11-19〜12-19 の30日では、予定の約56%が起動しなかった)。
+    # 差分が無ければコミットしない(下の「変化があればコミット」)ので、Pages の公開は中身が変わったときだけ起きる。
+    # 37分にしたのは、正時・30分の混雑と hojo-hq の他の定期処理(17分・23分など)を避けるため。
+    # 経緯: hojo-hq の失敗台帳 FK-015(収集と公開の時刻の設計の不一致)
+    - cron: "37 * * * *"
   workflow_dispatch:
   repository_dispatch:
     types: [hojo-hq-updated]
@@ -48,6 +57,32 @@ jobs:
       # 落ちた場合は**何もコミットしない**ので、前回の正しい内容が公開されたまま残る。
       - name: 配信ツリーを組み立て、このリポジトリへ書き出す
         run: python /tmp/hojo-hq/scripts/deploy_moradou.py --out "$GITHUB_WORKSPACE"
+
+      # 前回の公開より古い制度データで上書きしない(2026-12-20 追加)。
+      # 生成元の取得が古い版を返した等で updated_at が前回より前なら、何もコミットせずに落とす
+      # (前回の正しい内容が公開されたまま残る)。同じ時刻・新しい時刻なら通す。
+      - name: 制度データが前回の公開より古くないかを確かめる
+        run: |
+          python3 - <<'PY'
+          import json, re, subprocess, sys
+          FMT = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+          try:
+              new = json.load(open("seido.json", encoding="utf-8")).get("updated_at") or ""
+          except Exception as e:
+              print(f"::error::組み立てた seido.json を読めません({type(e).__name__})。コミットしません"); sys.exit(1)
+          if not FMT.match(new):
+              print(f"::error::組み立てた seido.json の updated_at の形式が想定外です({new!r})。コミットしません"); sys.exit(1)
+          r = subprocess.run(["git", "show", "HEAD:seido.json"], capture_output=True, text=True)
+          try:
+              old = json.loads(r.stdout).get("updated_at") or "" if r.returncode == 0 else ""
+          except Exception:
+              old = ""
+          if not FMT.match(old):
+              print(f"::warning::前回の公開の updated_at を確かめられません({old!r})。比較せずに進めます"); sys.exit(0)
+          if new < old:
+              print(f"::error::組み立てた制度データ({new})が前回の公開({old})より古いため、コミットしません"); sys.exit(1)
+          print(f"[info] 制度データの更新時刻: 前回 {old} → 今回 {new}")
+          PY
 
       - name: 変化があればコミット
         run: |
