@@ -49,6 +49,190 @@ jobs:
         with:
           python-version: "3.11"
 
+      # 制度データの検査(古い・壊れた内容で上書きしない)を用意し、検査そのものが壊れていないことを
+      # 毎回確かめてから使う(2026-12-20 追加・連携㊹)。公開されるのはこのリポジトリの中身なので、
+      # 検査スクリプトはリポジトリに置かず、実行のたびに作業用の一時フォルダへ書き出す。
+      - name: 制度データの検査を用意し、自己テストする
+        run: |
+          cat > "$RUNNER_TEMP/seido_guard.py" <<'PY'
+          """制度データ(seido.json)を前回の公開より古い・壊れた内容で上書きしないための検査。
+
+          使い方(build.yml から呼ぶ):
+            python3 seido_guard.py --self-test               検査そのものの自己テスト(毎回、使う前に走らせる)
+            python3 seido_guard.py --new seido.json --base HEAD     組み立てた内容を、前回の公開(HEAD)と比べる
+          終了コード: 0 = 公開してよい / 1 = 公開しない(前回の正しい内容が公開されたまま残る)
+
+          判定(2026-12-20。hojo-hq 失敗台帳 FK-016・連携㊹の条件):
+            止める: 組み立てた内容が読めない / 形が違う / updated_at の形式が違う / 未来すぎる / 前回より古い
+            通す(注意を残す): 前回の公開が無い・読めない・未来すぎる(比べられない。新しい内容は上の検査を通っているので、
+                              公開して直す。止めると壊れた公開が永久に残る) / 同じ時刻で中身が違う(手作業の修正で実例あり)
+            通す: 前回より新しい / 同じ時刻・同じ中身
+          日時は文字列ではなく、形式を確かめたうえで日時に直して比べる。
+          """
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from datetime import datetime, timedelta, timezone
+
+          JST = timezone(timedelta(hours=9))
+          FMT = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+          FUTURE_TOLERANCE = timedelta(minutes=60)
+
+          STOP, WARN, OK = "STOP", "WARN", "OK"
+
+
+          def parse_ts(s):
+              """'YYYY-MM-DD HH:MM'(JST・ゼロ埋め)だけを日時に直す。それ以外は None。"""
+              if not isinstance(s, str) or not FMT.match(s):
+                  return None
+              try:
+                  return datetime.strptime(s, "%Y-%m-%d %H:%M").replace(tzinfo=JST)
+              except ValueError:  # 2026-13-45 のような実在しない日時
+                  return None
+
+
+          def load(text):
+              try:
+                  d = json.loads(text)
+              except Exception:
+                  return None
+              return d if isinstance(d, dict) else None
+
+
+          def schema_problem(d):
+              items = d.get("items")
+              if not isinstance(items, list) or not items:
+                  return "items が空か、一覧になっていません"
+              if not all(isinstance(x, dict) for x in items):
+                  return "items の中に制度でないものがあります"
+              if d.get("count") != len(items):
+                  return f"count({d.get('count')!r})と items の件数({len(items)})が合いません"
+              return None
+
+
+          def judge(new_text, old_text, site_published, now):
+              """(区分, 判定コード, 説明)を返す。old_text は前回の公開に seido.json が無ければ None。"""
+              new = load(new_text) if new_text is not None else None
+              if new is None:
+                  return STOP, "NEW_UNREADABLE", "組み立てた seido.json を読めません"
+              p = schema_problem(new)
+              if p:
+                  return STOP, "NEW_SCHEMA", f"組み立てた seido.json の形が想定外です({p})"
+              new_ts = parse_ts(new.get("updated_at"))
+              if new_ts is None:
+                  return STOP, "NEW_FORMAT", f"組み立てた seido.json の updated_at の形式が想定外です({new.get('updated_at')!r})"
+              now_jst = now.astimezone(JST)
+              if new_ts > now_jst + FUTURE_TOLERANCE:
+                  return STOP, "NEW_FUTURE", f"組み立てた制度データの時刻({new['updated_at']})が現在({now_jst:%Y-%m-%d %H:%M})より先です"
+              n_new = len(new["items"])
+              if old_text is None:
+                  if site_published:
+                      return WARN, "OLD_MISSING", f"前回の公開に seido.json がありません(異常)。検査を通った新しい内容({new['updated_at']}・{n_new}件)を公開して直します"
+                  return OK, "FIRST", f"初回の公開です({new['updated_at']}・{n_new}件)"
+              old = load(old_text)
+              old_ts = parse_ts(old.get("updated_at")) if old else None
+              if old_ts is None:
+                  shown = old.get("updated_at") if old else "読めない"
+                  return WARN, "OLD_UNREADABLE", f"前回の公開の制度データを比べられません({shown!r})。検査を通った新しい内容({new['updated_at']}・{n_new}件)を公開して直します"
+              if old_ts > now_jst + FUTURE_TOLERANCE:
+                  return WARN, "OLD_FUTURE", f"前回の公開の時刻({old['updated_at']})が現在より先で不自然です。比べずに、検査を通った新しい内容({new['updated_at']})を公開して直します"
+              n_old = len(old["items"]) if isinstance(old.get("items"), list) else "?"
+              if new_ts < old_ts:
+                  return STOP, "OLDER", f"組み立てた制度データ({new['updated_at']})が前回の公開({old['updated_at']})より古いため、公開しません"
+              if new_ts == old_ts:
+                  if new == old:
+                      return OK, "SAME", f"制度データは前回と同じです({new['updated_at']}・{n_new}件)"
+                  return WARN, "SAME_TS_CHANGED", f"更新時刻は前回と同じ({new['updated_at']})ですが中身が違います(件数 {n_old}→{n_new})。手作業の修正で起きることがあるため公開します"
+              return OK, "NEWER", f"制度データの更新時刻: 前回 {old['updated_at']}({n_old}件) → 今回 {new['updated_at']}({n_new}件)"
+
+
+          def git_show(ref, path):
+              r = subprocess.run(["git", "show", f"{ref}:{path}"], capture_output=True, text=True)
+              return r.stdout if r.returncode == 0 else None
+
+
+          def git_has(ref, path):
+              return subprocess.run(["git", "cat-file", "-e", f"{ref}:{path}"], capture_output=True).returncode == 0
+
+
+          def report(level, code, msg):
+              tag = {STOP: "::error::", WARN: "::warning::", OK: "[info] "}[level]
+              print(f"{tag}{msg}(判定: {code})")
+              path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if path:
+                  with open(path, "a", encoding="utf-8") as f:
+                      f.write(f"- 制度データの検査: **{code}**({level}) {msg}\n")
+
+
+          def self_test():
+              now = datetime(2026, 12, 20, 3, 0, tzinfo=timezone.utc)  # = 12:00 JST
+
+              def doc(ts, n=2, **kw):
+                  d = {"updated_at": ts, "count": n, "items": [{"id": f"x{i}"} for i in range(n)]}
+                  d.update(kw)
+                  return json.dumps(d, ensure_ascii=False)
+
+              cases = [
+                  # (名前, new, old, 公開済みか, 期待する判定コード)
+                  ("新しい", doc("2026-12-20 08:40"), doc("2026-12-19 15:11"), True, "NEWER"),
+                  ("同じ時刻・同じ中身", doc("2026-12-20 08:40"), doc("2026-12-20 08:40"), True, "SAME"),
+                  ("同じ時刻・中身が違う", doc("2026-12-20 08:40", 3), doc("2026-12-20 08:40"), True, "SAME_TS_CHANGED"),
+                  ("年またぎ", doc("2026-01-01 00:05"), doc("2025-12-31 23:55"), True, "NEWER"),
+                  ("1分古い", doc("2026-12-20 08:39"), doc("2026-12-20 08:40"), True, "OLDER"),
+                  ("1日古い", doc("2026-12-19 08:40"), doc("2026-12-20 08:40"), True, "OLDER"),
+                  ("文字列なら逆転する桁(9時と10時)", doc("2026-12-20 10:00"), doc("2026-12-20 09:05"), True, "NEWER"),
+                  ("ゼロ埋めなしは止める", doc("2026-12-20 9:05"), doc("2026-12-20 08:00"), True, "NEW_FORMAT"),
+                  ("日付だけは止める", doc("2026-12-20"), doc("2026-12-19 08:00"), True, "NEW_FORMAT"),
+                  ("実在しない日時は止める", doc("2026-13-45 08:00"), doc("2026-12-19 08:00"), True, "NEW_FORMAT"),
+                  ("UTC 表記の混入は止める", doc("2026-12-20T08:40Z"), doc("2026-12-19 08:00"), True, "NEW_FORMAT"),
+                  ("未来すぎる新しい値は止める", doc("2026-12-20 13:01"), doc("2026-12-19 08:00"), True, "NEW_FUTURE"),
+                  ("許容内の先の時刻は通す", doc("2026-12-20 12:59"), doc("2026-12-19 08:00"), True, "NEWER"),
+                  ("空の文字列は止める", "", doc("2026-12-19 08:00"), True, "NEW_UNREADABLE"),
+                  ("壊れたJSONは止める", "{", doc("2026-12-19 08:00"), True, "NEW_UNREADABLE"),
+                  ("一覧でないJSONは止める", "[]", doc("2026-12-19 08:00"), True, "NEW_UNREADABLE"),
+                  ("items が空は止める", doc("2026-12-20 08:40", 0), doc("2026-12-19 08:00"), True, "NEW_SCHEMA"),
+                  ("件数の食い違いは止める", doc("2026-12-20 08:40", count=5), doc("2026-12-19 08:00"), True, "NEW_SCHEMA"),
+                  ("初回の公開", doc("2026-12-20 08:40"), None, False, "FIRST"),
+                  ("公開済みなのに前回のデータが無い", doc("2026-12-20 08:40"), None, True, "OLD_MISSING"),
+                  ("前回が壊れている", doc("2026-12-20 08:40"), "{", True, "OLD_UNREADABLE"),
+                  ("前回の時刻が読めない", doc("2026-12-20 08:40"), doc(""), True, "OLD_UNREADABLE"),
+                  ("前回が未来すぎる", doc("2026-12-20 08:40"), doc("2027-01-01 00:00"), True, "OLD_FUTURE"),
+              ]
+              want_level = {"NEWER": OK, "SAME": OK, "FIRST": OK, "SAME_TS_CHANGED": WARN, "OLD_MISSING": WARN,
+                            "OLD_UNREADABLE": WARN, "OLD_FUTURE": WARN}
+              bad = 0
+              for name, new, old, pub, want in cases:
+                  level, code, _ = judge(new, old, pub, now)
+                  ok = code == want and level == want_level.get(want, STOP)
+                  bad += not ok
+                  print(f"  {'OK' if ok else 'NG'} {name}: {code}({level})" + ("" if ok else f" 期待 {want}"))
+              print(f"[self-test] 制度データの検査 OK {len(cases) - bad} / NG {bad}")
+              return 1 if bad else 0
+
+
+          def main(argv):
+              if argv[:1] == ["--self-test"]:
+                  return self_test()
+              args = dict(zip(argv[::2], argv[1::2]))
+              base = args.get("--base", "HEAD")
+              try:
+                  new_text = open(args.get("--new", "seido.json"), encoding="utf-8").read()
+              except OSError:
+                  new_text = None
+              old_text = git_show(base, "seido.json")
+              published = git_has(base, "index.html")
+              level, code, msg = judge(new_text, old_text, published, datetime.now(timezone.utc))
+              report(level, code, msg)
+              return 1 if level == STOP else 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main(sys.argv[1:]))
+          PY
+          python3 "$RUNNER_TEMP/seido_guard.py" --self-test
+
       # 検査そのものが壊れていないことを毎回確かめてから使う
       - name: 組み立てスクリプトの自己テスト
         run: python /tmp/hojo-hq/scripts/deploy_moradou.py --self-test
@@ -58,31 +242,12 @@ jobs:
       - name: 配信ツリーを組み立て、このリポジトリへ書き出す
         run: python /tmp/hojo-hq/scripts/deploy_moradou.py --out "$GITHUB_WORKSPACE"
 
-      # 前回の公開より古い制度データで上書きしない(2026-12-20 追加)。
-      # 生成元の取得が古い版を返した等で updated_at が前回より前なら、何もコミットせずに落とす
-      # (前回の正しい内容が公開されたまま残る)。同じ時刻・新しい時刻なら通す。
+      # 前回の公開より古い・壊れた制度データで上書きしない(2026-12-20 追加)。
+      # 止めたときは何もコミットしないので、前回の正しい内容が公開されたまま残る。
+      # 前回の公開が無い・読めない・時刻が不自然なときは、比べられないことを注意として残し、
+      # 検査を通った新しい内容で公開して直す(止めると壊れた公開が永久に残るため)。判定の一覧は検査の冒頭の説明を参照。
       - name: 制度データが前回の公開より古くないかを確かめる
-        run: |
-          python3 - <<'PY'
-          import json, re, subprocess, sys
-          FMT = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
-          try:
-              new = json.load(open("seido.json", encoding="utf-8")).get("updated_at") or ""
-          except Exception as e:
-              print(f"::error::組み立てた seido.json を読めません({type(e).__name__})。コミットしません"); sys.exit(1)
-          if not FMT.match(new):
-              print(f"::error::組み立てた seido.json の updated_at の形式が想定外です({new!r})。コミットしません"); sys.exit(1)
-          r = subprocess.run(["git", "show", "HEAD:seido.json"], capture_output=True, text=True)
-          try:
-              old = json.loads(r.stdout).get("updated_at") or "" if r.returncode == 0 else ""
-          except Exception:
-              old = ""
-          if not FMT.match(old):
-              print(f"::warning::前回の公開の updated_at を確かめられません({old!r})。比較せずに進めます"); sys.exit(0)
-          if new < old:
-              print(f"::error::組み立てた制度データ({new})が前回の公開({old})より古いため、コミットしません"); sys.exit(1)
-          print(f"[info] 制度データの更新時刻: 前回 {old} → 今回 {new}")
-          PY
+        run: python3 "$RUNNER_TEMP/seido_guard.py" --new seido.json --base HEAD
 
       - name: 変化があればコミット
         run: |
@@ -94,10 +259,19 @@ jobs:
             exit 0
           fi
           git commit -m "auto: hojo-hq から再生成 $(date -u '+%Y-%m-%d %H:%M UTC')"
+          # push が弾かれたとき、組み立てている間に公開先が先へ進んでいたら、取り込まずに今回は公開しない
+          # (取り込んで重ねると、より新しい公開を古い生成物で上書きしたり、2つの版の制度データが
+          # 混ざったりしうる。2026-12-20 変更・連携㊹)。次の定時に最新から作り直す。
+          # 公開先が進んでいない(通信の一時的な失敗)ときだけ、同じ内容の push をやり直す。
+          branch="${GITHUB_REF_NAME:-main}"
+          base_sha="$(git rev-parse HEAD~1)"
           pushed=0
           for i in 1 2 3; do
-            git push && pushed=1 && break
+            git push origin "HEAD:$branch" && pushed=1 && break
             echo "push retry $i"; sleep 5
-            git pull --rebase || git rebase --abort
+            if git fetch -q origin "$branch" && [ "$(git rev-parse FETCH_HEAD)" != "$base_sha" ]; then
+              echo "::error::組み立てている間に公開先が更新されました。古い生成物で上書きしないよう、今回は公開しません(次の定時に最新から作り直します)"
+              exit 1
+            fi
           done
           [ "$pushed" = "1" ] || { echo "::error::pushに3回失敗しました"; exit 1; }
