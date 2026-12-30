@@ -1,6 +1,6 @@
 # moradou（配信専用）
 
-もらいわすれ堂（株式会社フクギイロ）の公開サイト moradou.jp の配信先です。
+もらいわすれ堂 運営チームの公開サイト moradou.jp の配信先です。
 
 **このリポジトリを直接編集しないでください。** 中身は
 [allgroup-inc/hojo-hq](https://github.com/allgroup-inc/hojo-hq) の `site/` から
