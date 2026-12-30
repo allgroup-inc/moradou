@@ -23,6 +23,11 @@ on:
     # 経緯: hojo-hq の失敗台帳 FK-016(収集と公開の時刻の設計の不一致)
     - cron: "37 * * * *"
   workflow_dispatch:
+    inputs:
+      allow_older:
+        description: "制度データを意図して古い版へ戻すときだけ true(前回の公開より古くても公開する)"
+        type: boolean
+        default: false
   repository_dispatch:
     types: [hojo-hq-updated]
 permissions:
@@ -34,8 +39,12 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      # 起動した時点の commit ではなく、いまのブランチの先頭から作る。同時実行禁止で待っていた回が
+      # 古い commit から作ると、先の回の公開と比べられず push が弾かれて赤になる(2026-12-30 独立レビュー)
       - name: 配信先(このリポジトリ)を取得
         uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
 
       - name: 生成元(hojo-hq・Public)を取得
         run: |
@@ -148,13 +157,32 @@ jobs:
               return OK, "NEWER", f"制度データの更新時刻: 前回 {old['updated_at']}({n_old}件) → 今回 {new['updated_at']}({n_new}件)"
 
 
-          def git_show(ref, path):
-              r = subprocess.run(["git", "show", f"{ref}:{path}"], capture_output=True, text=True)
-              return r.stdout if r.returncode == 0 else None
+          class GitError(Exception):
+              pass
+
+
+          def git_base_ok(ref):
+              """比べる相手(前回の公開の commit)が読めるか。読めないのに「初回」と見なすと古いデータが素通りする。"""
+              r = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                                 capture_output=True, text=True)
+              return r.returncode == 0
 
 
           def git_has(ref, path):
-              return subprocess.run(["git", "cat-file", "-e", f"{ref}:{path}"], capture_output=True).returncode == 0
+              """ファイルが無ければ False。git 自体の失敗は「無い」と区別して GitError にする(2026-12-30 独立レビュー)。"""
+              r = subprocess.run(["git", "ls-tree", "--name-only", ref, "--", path], capture_output=True, text=True)
+              if r.returncode != 0:
+                  raise GitError(f"git ls-tree {ref} {path} が失敗しました: {r.stderr.strip()[:200]}")
+              return r.stdout.strip() == path
+
+
+          def git_show(ref, path):
+              if not git_has(ref, path):
+                  return None
+              r = subprocess.run(["git", "show", f"{ref}:{path}"], capture_output=True, text=True)
+              if r.returncode != 0:
+                  raise GitError(f"git show {ref}:{path} が失敗しました: {r.stderr.strip()[:200]}")
+              return r.stdout
 
 
           def report(level, code, msg):
@@ -208,8 +236,54 @@ jobs:
                   ok = code == want and level == want_level.get(want, STOP)
                   bad += not ok
                   print(f"  {'OK' if ok else 'NG'} {name}: {code}({level})" + ("" if ok else f" 期待 {want}"))
-              print(f"[self-test] 制度データの検査 OK {len(cases) - bad} / NG {bad}")
+              bad += git_self_test(now)
+              print(f"[self-test] 制度データの検査 OK {len(cases) + 6 - bad} / NG {bad}")
               return 1 if bad else 0
+
+
+          def git_self_test(now):
+              """git から前回の公開を読む経路も試す(judge だけでは git の失敗を捕まえられない。2026-12-30 独立レビュー)。"""
+              import tempfile
+
+              def doc(ts):
+                  return json.dumps({"updated_at": ts, "count": 1, "items": [{"id": "x"}]})
+
+              def run(cwd, *a):
+                  subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *a],
+                                 cwd=cwd, check=True, capture_output=True)
+
+              bad = 0
+              here = os.getcwd()
+              with tempfile.TemporaryDirectory() as tmp:
+                  plain = os.path.join(tmp, "plain")
+                  os.mkdir(plain)
+                  repo = os.path.join(tmp, "repo")
+                  os.mkdir(repo)
+                  run(repo, "init", "-q")
+                  run(repo, "commit", "-q", "--allow-empty", "-m", "empty")
+                  cases = []
+                  try:
+                      os.chdir(plain)   # git の管理外
+                      cases.append(("git の管理外", check(doc("2020-01-01 00:00"), "HEAD", now, False)[1], "BASE_UNREADABLE"))
+                      os.chdir(repo)
+                      cases.append(("打ち間違えた base", check(doc("2020-01-01 00:00"), "HAED", now, False)[1], "BASE_UNREADABLE"))
+                      cases.append(("本当の初回", check(doc("2026-12-20 08:40"), "HEAD", now, False)[1], "FIRST"))
+                      with open("seido.json", "w") as f:
+                          f.write(doc("2026-12-20 08:40"))
+                      with open("index.html", "w") as f:
+                          f.write("<p>")
+                      run(repo, "add", ".")
+                      run(repo, "commit", "-q", "-m", "pub")
+                      cases.append(("公開済みより古い", check(doc("2020-01-01 00:00"), "HEAD", now, False)[1], "OLDER"))
+                      cases.append(("古い版への戻しを許可", check(doc("2020-01-01 00:00"), "HEAD", now, True)[1], "OLDER_ALLOWED"))
+                      cases.append(("公開済みより新しい", check(doc("2026-12-20 09:00"), "HEAD", now, False)[1], "NEWER"))
+                  finally:
+                      os.chdir(here)
+              for name, got, want in cases:
+                  ok = got == want
+                  bad += not ok
+                  print(f"  {'OK' if ok else 'NG'} {name}: {got}" + ("" if ok else f" 期待 {want}"))
+              return bad
 
 
           def main(argv):
@@ -221,11 +295,27 @@ jobs:
                   new_text = open(args.get("--new", "seido.json"), encoding="utf-8").read()
               except OSError:
                   new_text = None
-              old_text = git_show(base, "seido.json")
-              published = git_has(base, "index.html")
-              level, code, msg = judge(new_text, old_text, published, datetime.now(timezone.utc))
+              level, code, msg = check(new_text, base, datetime.now(timezone.utc))
               report(level, code, msg)
               return 1 if level == STOP else 0
+
+
+          def check(new_text, base, now, allow_older=None):
+              """前回の公開(base)を git から読んで判定する。git が読めなければ止める(初回と取り違えない)。"""
+              if allow_older is None:
+                  allow_older = os.environ.get("ALLOW_OLDER", "").lower() == "true"
+              if not git_base_ok(base):
+                  return STOP, "BASE_UNREADABLE", f"前回の公開({base})を git で読めません。比べられないため公開しません"
+              try:
+                  old_text = git_show(base, "seido.json")
+                  published = git_has(base, "index.html")
+              except GitError as e:
+                  return STOP, "GIT_ERROR", f"前回の公開を読む途中で git が失敗しました({e})。公開しません"
+              level, code, msg = judge(new_text, old_text, published, now)
+              # 意図して古い版へ戻すときの逃げ道。人が手動実行で allow_older を選んだときだけ通す
+              if code == "OLDER" and allow_older:
+                  return WARN, "OLDER_ALLOWED", msg.replace("公開しません", "手動実行で古い版への戻しが許可されたため公開します")
+              return level, code, msg
 
 
           if __name__ == "__main__":
@@ -247,6 +337,8 @@ jobs:
       # 前回の公開が無い・読めない・時刻が不自然なときは、比べられないことを注意として残し、
       # 検査を通った新しい内容で公開して直す(止めると壊れた公開が永久に残るため)。判定の一覧は検査の冒頭の説明を参照。
       - name: 制度データが前回の公開より古くないかを確かめる
+        env:
+          ALLOW_OLDER: ${{ inputs.allow_older || 'false' }}
         run: python3 "$RUNNER_TEMP/seido_guard.py" --new seido.json --base HEAD
 
       - name: 変化があればコミット
@@ -269,7 +361,12 @@ jobs:
           for i in 1 2 3; do
             git push origin "HEAD:$branch" && pushed=1 && break
             echo "push retry $i"; sleep 5
-            if git fetch -q origin "$branch" && [ "$(git rev-parse FETCH_HEAD)" != "$base_sha" ]; then
+            if git fetch -q origin "$branch" && [ "$(git rev-parse FETCH_HEAD)" = "$(git rev-parse HEAD)" ]; then
+              # push 自体は届いていて、応答だけが切れた(公開済み)。失敗と誤報しない(2026-12-30 独立レビュー)
+              echo "[info] 前回の push は公開先に届いていました"
+              pushed=1; break
+            fi
+            if [ "$(git rev-parse FETCH_HEAD)" != "$base_sha" ]; then
               echo "::error::組み立てている間に公開先が更新されました。古い生成物で上書きしないよう、今回は公開しません(次の定時に最新から作り直します)"
               exit 1
             fi
